@@ -1,0 +1,48 @@
+# terraform.tfvars.example
+# Copy this file to terraform.tfvars and fill in your actual values
+
+# Name of your application (lowercase, alphanumeric, hyphens only)
+# This will be used as a prefix for all AWS resources
+app_name = "my-ecs-app"
+
+# Container Configuration
+# Full URI to your container image in ECR
+# Format: <account-id>.dkr.ecr.<region>.amazonaws.com/<repository-name>
+image_uri = "123456789012.dkr.ecr.us-west-2.amazonaws.com/your-app-name"
+
+# Container image tag to deploy
+image_tag = "latest"
+
+# VPC ID where ECS resources will be deployed
+vpc_id = "vpc-xxxxxxxxxxxxxxxxx"
+
+# Private subnet IDs for ECS tasks (recommended: at least 2 for high availability)
+private_subnet_ids = ["subnet-xxxxxxxxxxxxxxxxx", "subnet-yyyyyyyyyyyyyyyyy"]
+
+# Public subnet IDs for ALB (required if create_alb = true)
+public_subnet_ids = ["subnet-zzzzzzzzzzzzzzzzz", "subnet-aaaaaaaaaaaaaaaaaa"]
+
+# Create Application Load Balancer for the service (default: false)
+# create_alb = false
+# ssl_certificate_arn="arn:aws:acm:Region:444455556666:certificate/certificate_ID"
+
+# Make the ALB internet-facing - requires create_alb = true (default: false)
+# enable_alb_public_access = false
+
+# CPU units for the ECS task - 256, 512, 1024, 2048, 4096 (default: 256)
+# task_cpu = 256
+
+# Memory (MB) for the ECS task - must be compatible with CPU (default: 512)
+# task_memory = 512
+
+# Port the container listens on (default: 80)
+# container_port = 80
+
+# Desired number of ECS tasks to run (default: 1)
+# desired_count = 1
+
+# Path for ALB health checks (default: "/")
+# health_check_path = "/"
+
+# CloudWatch log retention in days (default: 14)
+# log_retention_days = 14

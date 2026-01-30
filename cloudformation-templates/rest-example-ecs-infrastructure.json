@@ -1,0 +1,757 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "ECS Infrastructure for Application with configurable ALB options (uksb-elh2nosuv3)",
+  "Parameters": {
+    "AppName": {
+      "Description": "Name of the application",
+      "Type": "String"
+    },
+    "ImageUri": {
+      "Description": "URI of the container image repository",
+      "Type": "String"
+    },
+    "ImageTag": {
+      "Description": "Tag of the container image to deploy",
+      "Type": "String"
+    },
+    "VpcId": {
+      "Description": "VPC ID for deployment",
+      "Type": "String"
+    },
+    "PrivateSubnetIds": {
+      "Description": "List of private subnet IDs for ECS tasks and internal ALB",
+      "Type": "CommaDelimitedList"
+    },
+    "PublicSubnetIds": {
+      "Description": "List of public subnet IDs for public ALB (required if CreateALB = true and EnableALBPublicAccess = true)",
+      "Type": "CommaDelimitedList",
+      "Default": ""
+    },
+    "CreateALB": {
+      "Description": "Create Application Load Balancer for the service",
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": ["true", "false"]
+    },
+    "EnableALBPublicAccess": {
+      "Description": "Make the ALB internet-facing (requires CreateALB = true)",
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": ["true", "false"]
+    },
+    "TaskCpu": {
+      "Description": "CPU units for the ECS task (256, 512, 1024, 2048, 4096)",
+      "Type": "Number",
+      "Default": 256,
+      "AllowedValues": [256, 512, 1024, 2048, 4096]
+    },
+    "TaskMemory": {
+      "Description": "Memory (MB) for the ECS task",
+      "Type": "Number",
+      "Default": 512
+    },
+    "ContainerPort": {
+      "Description": "Port the container listens on",
+      "Type": "Number",
+      "Default": 3000
+    },
+    "DesiredCount": {
+      "Description": "Desired number of ECS tasks to run",
+      "Type": "Number",
+      "Default": 1
+    },
+    "HealthCheckPath": {
+      "Description": "Path for ALB health checks",
+      "Type": "String",
+      "Default": "/"
+    },
+    "LogRetentionDays": {
+      "Description": "CloudWatch log retention in days",
+      "Type": "Number",
+      "Default": 14,
+      "AllowedValues": [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
+    },
+    "VpcCidr": {
+      "Description": "CIDR block of the VPC for VPC endpoint security group access",
+      "Type": "String",
+      "Default": "10.0.0.0/16"
+    },
+    "RouteTableIds": {
+      "Description": "List of route table IDs for S3 Gateway endpoint (typically private subnet route tables). Required for ECR image layer downloads.",
+      "Type": "CommaDelimitedList"
+    },
+    "SSLCertificateArn": {
+      "Description": "ARN of the SSL certificate for HTTPS ALB listener (required if CreateALB = true)",
+      "Type": "String",
+      "Default": ""
+    }
+  },
+  "Conditions": {
+    "CreateALBCondition": {
+      "Fn::Equals": [{"Ref": "CreateALB"}, "true"]
+    },
+    "DoNotCreateALBCondition": {
+      "Fn::Not": [{"Condition": "CreateALBCondition"}]
+    },
+    "EnableALBPublicAccessCondition": {
+      "Fn::And": [
+        {"Condition": "CreateALBCondition"},
+        {"Fn::Equals": [{"Ref": "EnableALBPublicAccess"}, "true"]}
+      ]
+    },
+    "CreateS3BucketCondition": {
+      "Condition": "EnableALBPublicAccessCondition"
+    },
+    "HasPublicSubnets": {
+      "Fn::Not": [
+        {"Fn::Equals": [{"Fn::Join": ["", {"Ref": "PublicSubnetIds"}]}, ""]}
+      ]
+    }
+  },
+  "Resources": {
+    "ECSCluster": {
+      "Type": "AWS::ECS::Cluster",
+      "Properties": {
+        "ClusterName": {"Fn::Sub": "${AppName}-cluster"},
+        "ClusterSettings": [
+          {
+            "Name": "containerInsights",
+            "Value": "enabled"
+          }
+        ]
+      }
+    },
+    "LogsKMSKey": {
+      "Type": "AWS::KMS::Key",
+      "Properties": {
+        "Description": "KMS key for encrypting CloudWatch Logs",
+        "EnableKeyRotation": true,
+        "KeyPolicy": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "Enable IAM User Permissions",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:root"}
+              },
+              "Action": "kms:*",
+              "Resource": "*"
+            },
+            {
+              "Sid": "Allow CloudWatch Logs to use the key",
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "logs.amazonaws.com"
+              },
+              "Action": [
+                "kms:Encrypt*",
+                "kms:Decrypt*",
+                "kms:ReEncrypt*",
+                "kms:GenerateDataKey*",
+                "kms:Describe*"
+              ],
+              "Resource": "*"
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": {"Fn::Sub": "${AppName}-logs-kms-key"}
+          }
+        ]
+      }
+    },
+    "LogsKMSKeyAlias": {
+      "Type": "AWS::KMS::Alias",
+      "Properties": {
+        "AliasName": {"Fn::Sub": "alias/${AppName}-logs-kms-key"},
+        "TargetKeyId": {"Ref": "LogsKMSKey"}
+      }
+    },
+    "CloudWatchLogsGroup": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": {"Fn::Sub": "/ecs/${AppName}"},
+        "RetentionInDays": {"Ref": "LogRetentionDays"},
+        "KmsKeyId": {"Fn::GetAtt": ["LogsKMSKey", "Arn"]}
+      }
+    },
+    "ECSTaskExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {"Fn::Sub": "${AppName}-task-execution-role"},
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+        ],
+        "Policies": [
+          {
+            "PolicyName": "KMSAccess",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "kms:Encrypt",
+                    "kms:Decrypt",
+                    "kms:ReEncrypt*",
+                    "kms:GenerateDataKey*",
+                    "kms:Describe*"
+                  ],
+                  "Resource": {"Fn::GetAtt": ["LogsKMSKey", "Arn"]}
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "ECSTaskRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {"Fn::Sub": "${AppName}-task-role"},
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ecs-tasks.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        }
+      }
+    },
+    "ECSSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupName": {"Fn::Sub": "${AppName}-ecs-sg"},
+        "GroupDescription": {"Fn::Sub": "Security group for ${AppName} ECS tasks"},
+        "VpcId": {"Ref": "VpcId"},
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": "0.0.0.0/0",
+            "Description": "Allow HTTPS outbound for ECR image pulls and AWS API calls"
+          }
+        ]
+      }
+    },
+    "ECSSecurityGroupIngressFromALB": {
+      "Type": "AWS::EC2::SecurityGroupIngress",
+      "Condition": "CreateALBCondition",
+      "Properties": {
+        "GroupId": {"Ref": "ECSSecurityGroup"},
+        "IpProtocol": "tcp",
+        "FromPort": {"Ref": "ContainerPort"},
+        "ToPort": {"Ref": "ContainerPort"},
+        "SourceSecurityGroupId": {"Ref": "ALBSecurityGroup"},
+        "Description": "Allow traffic from ALB to container port"
+      }
+    },
+    "ECSTaskDefinition": {
+      "Type": "AWS::ECS::TaskDefinition",
+      "Properties": {
+        "Family": {"Fn::Sub": "${AppName}-task"},
+        "NetworkMode": "awsvpc",
+        "RequiresCompatibilities": ["FARGATE"],
+        "Cpu": {"Ref": "TaskCpu"},
+        "Memory": {"Ref": "TaskMemory"},
+        "ExecutionRoleArn": {"Ref": "ECSTaskExecutionRole"},
+        "TaskRoleArn": {"Ref": "ECSTaskRole"},
+        "ContainerDefinitions": [
+          {
+            "Name": {"Fn::Sub": "${AppName}-container"},
+            "Image": {"Fn::Sub": "${ImageUri}:${ImageTag}"},
+            "Essential": true,
+            "PortMappings": [
+              {
+                "Name": {"Fn::Sub": "${AppName}-port"},
+                "ContainerPort": {"Ref": "ContainerPort"},
+                "Protocol": "tcp"
+              }
+            ],
+            "LogConfiguration": {
+              "LogDriver": "awslogs",
+              "Options": {
+                "awslogs-group": {"Fn::Sub": "/ecs/${AppName}"},
+                "awslogs-region": {"Ref": "AWS::Region"},
+                "awslogs-stream-prefix": {"Fn::Sub": "${AppName}-container"}
+              }
+            }
+          }
+        ]
+      }
+    },
+    "ECSServiceWithALB": {
+      "Type": "AWS::ECS::Service",
+      "Condition": "CreateALBCondition",
+      "DependsOn": ["ALBListener", "ALBTargetGroup", "ApplicationLoadBalancer"],
+      "Properties": {
+        "ServiceName": {"Fn::Sub": "${AppName}-service"},
+        "Cluster": {"Ref": "ECSCluster"},
+        "TaskDefinition": {"Ref": "ECSTaskDefinition"},
+        "DesiredCount": {"Ref": "DesiredCount"},
+        "CapacityProviderStrategy": [
+          {
+            "CapacityProvider": "FARGATE",
+            "Weight": 1
+          }
+        ],
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "SecurityGroups": [{"Ref": "ECSSecurityGroup"}],
+            "Subnets": {"Ref": "PrivateSubnetIds"}
+          }
+        },
+        "LoadBalancers": [
+          {
+            "TargetGroupArn": {"Ref": "ALBTargetGroup"},
+            "ContainerName": {"Fn::Sub": "${AppName}-container"},
+            "ContainerPort": {"Ref": "ContainerPort"}
+          }
+        ],
+        "DeploymentConfiguration": {
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          },
+          "MaximumPercent": 200,
+          "MinimumHealthyPercent": 100
+        },
+        "EnableECSManagedTags": true,
+        "EnableExecuteCommand": false
+      }
+    },
+    "ECSServiceWithoutALB": {
+      "Type": "AWS::ECS::Service",
+      "Condition": "DoNotCreateALBCondition",
+      "Properties": {
+        "ServiceName": {"Fn::Sub": "${AppName}-service"},
+        "Cluster": {"Ref": "ECSCluster"},
+        "TaskDefinition": {"Ref": "ECSTaskDefinition"},
+        "DesiredCount": {"Ref": "DesiredCount"},
+        "CapacityProviderStrategy": [
+          {
+            "CapacityProvider": "FARGATE",
+            "Weight": 1
+          }
+        ],
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "DISABLED",
+            "SecurityGroups": [{"Ref": "ECSSecurityGroup"}],
+            "Subnets": {"Ref": "PrivateSubnetIds"}
+          }
+        },
+        "DeploymentConfiguration": {
+          "DeploymentCircuitBreaker": {
+            "Enable": true,
+            "Rollback": true
+          },
+          "MaximumPercent": 200,
+          "MinimumHealthyPercent": 100
+        },
+        "EnableECSManagedTags": true,
+        "EnableExecuteCommand": true
+      }
+    },
+    "ALBSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Condition": "CreateALBCondition",
+      "Properties": {
+        "GroupName": {"Fn::Sub": "${AppName}-alb-sg"},
+        "GroupDescription": {"Fn::Sub": "Security group for ${AppName} ALB"},
+        "VpcId": {"Ref": "VpcId"},
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": {
+              "Fn::If": [
+                "EnableALBPublicAccessCondition",
+                "0.0.0.0/0",
+                "10.0.0.0/8"
+              ]
+            },
+            "Description": {
+              "Fn::If": [
+                "EnableALBPublicAccessCondition",
+                "Allow HTTPS traffic from the internet",
+                "Allow HTTPS traffic from VPC"
+              ]
+            }
+          }
+        ],
+        "SecurityGroupEgress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 0,
+            "ToPort": 65535,
+            "CidrIp": "10.0.0.0/8",
+            "Description": "Allow outbound traffic to ECS tasks"
+          }
+        ]
+      }
+    },
+    "ALBAccessLogsBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Condition": "CreateS3BucketCondition",
+      "Properties": {
+        "BucketName": {"Fn::Sub": "${AppName}-alb-access-logs-${AWS::AccountId}-${AWS::Region}"},
+        "AccessControl": "Private",
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "VersioningConfiguration": {
+          "Status": "Enabled"
+        },
+        "LoggingConfiguration": {
+          "DestinationBucketName": {"Fn::Sub": "${AppName}-alb-access-logs-${AWS::AccountId}-${AWS::Region}"},
+          "LogFilePrefix": "access-logs/"
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "DeleteOldLogs",
+              "Status": "Enabled",
+              "ExpirationInDays": 90
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Name",
+            "Value": {"Fn::Sub": "${AppName}-alb-access-logs"}
+          }
+        ],
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ALBAccessLogsBucketPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Condition": "CreateS3BucketCondition",
+      "Properties": {
+        "Bucket": {"Ref": "ALBAccessLogsBucket"},
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "logdelivery.elasticloadbalancing.amazonaws.com"
+              },
+              "Action": "s3:PutObject",
+              "Resource": {"Fn::Sub": "arn:aws:s3:::${AppName}-alb-access-logs-${AWS::AccountId}-${AWS::Region}/AWSLogs/${AWS::AccountId}/*"},
+              "Condition": {
+                "StringEquals": {
+                  "s3:x-amz-acl": "bucket-owner-full-control"
+                }
+              }
+            },
+            {
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {"Fn::Sub": "arn:aws:s3:::${AppName}-alb-access-logs-${AWS::AccountId}-${AWS::Region}/*"},
+                {"Fn::Sub": "arn:aws:s3:::${AppName}-alb-access-logs-${AWS::AccountId}-${AWS::Region}"}
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "ApplicationLoadBalancer": {
+      "Type": "AWS::ElasticLoadBalancingV2::LoadBalancer",
+      "Condition": "CreateALBCondition",
+      "Properties": {
+        "Name": {"Fn::Sub": "${AppName}-alb"},
+        "Scheme": {
+          "Fn::If": [
+            "EnableALBPublicAccessCondition",
+            "internet-facing",
+            "internal"
+          ]
+        },
+        "SecurityGroups": [{"Ref": "ALBSecurityGroup"}],
+        "Subnets": {
+          "Fn::If": [
+            "EnableALBPublicAccessCondition",
+            {"Ref": "PublicSubnetIds"},
+            {"Ref": "PrivateSubnetIds"}
+          ]
+        },
+        "LoadBalancerAttributes": {
+          "Fn::If": [
+            "CreateS3BucketCondition",
+            [
+              {
+                "Key": "idle_timeout.timeout_seconds",
+                "Value": "60"
+              },
+              {
+                "Key": "routing.http.drop_invalid_header_fields.enabled",
+                "Value": "true"
+              },
+              {
+                "Key": "deletion_protection.enabled",
+                "Value": "true"
+              },
+              {
+                "Key": "access_logs.s3.enabled",
+                "Value": "true"
+              },
+              {
+                "Key": "access_logs.s3.bucket",
+                "Value": {"Ref": "ALBAccessLogsBucket"}
+              }
+            ],
+            [
+              {
+                "Key": "idle_timeout.timeout_seconds",
+                "Value": "60"
+              },
+              {
+                "Key": "routing.http.drop_invalid_header_fields.enabled",
+                "Value": "true"
+              },
+              {
+                "Key": "deletion_protection.enabled",
+                "Value": "true"
+              }
+            ]
+          ]
+        }
+      }
+    },
+    "ALBTargetGroup": {
+      "Type": "AWS::ElasticLoadBalancingV2::TargetGroup",
+      "Condition": "CreateALBCondition",
+      "Properties": {
+        "Name": {"Fn::Sub": "${AppName}-tg"},
+        "Port": {"Ref": "ContainerPort"},
+        "Protocol": "HTTP",
+        "VpcId": {"Ref": "VpcId"},
+        "TargetType": "ip",
+        "HealthCheckIntervalSeconds": 30,
+        "HealthCheckPath": {"Ref": "HealthCheckPath"},
+        "HealthCheckProtocol": "HTTP",
+        "HealthCheckTimeoutSeconds": 5,
+        "HealthyThresholdCount": 2,
+        "UnhealthyThresholdCount": 5,
+        "TargetGroupAttributes": [
+          {
+            "Key": "deregistration_delay.timeout_seconds",
+            "Value": "150"
+          }
+        ]
+      }
+    },
+    "ALBListener": {
+      "Type": "AWS::ElasticLoadBalancingV2::Listener",
+      "Condition": "CreateALBCondition",
+      "Properties": {
+        "LoadBalancerArn": {"Ref": "ApplicationLoadBalancer"},
+        "Port": 443,
+        "Protocol": "HTTPS",
+        "SslPolicy": "ELBSecurityPolicy-TLS-1-2-2017-01",
+        "Certificates": [
+          {
+            "CertificateArn": {"Ref": "SSLCertificateArn"}
+          }
+        ],
+        "DefaultActions": [
+          {
+            "Type": "forward",
+            "TargetGroupArn": {"Ref": "ALBTargetGroup"}
+          }
+        ]
+      }
+    },
+    "VPCEndpointSecurityGroup": {
+      "Type": "AWS::EC2::SecurityGroup",
+      "Properties": {
+        "GroupName": {"Fn::Sub": "${AppName}-vpc-endpoints-sg"},
+        "GroupDescription": {"Fn::Sub": "Security group for ${AppName} VPC Endpoints"},
+        "VpcId": {"Ref": "VpcId"},
+        "SecurityGroupIngress": [
+          {
+            "IpProtocol": "tcp",
+            "FromPort": 443,
+            "ToPort": 443,
+            "CidrIp": {"Ref": "VpcCidr"},
+            "Description": "Allow HTTPS traffic from VPC to VPC endpoints"
+          }
+        ]
+      }
+    },
+    "ECRAPIEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": {"Ref": "VpcId"},
+        "ServiceName": {"Fn::Sub": "com.amazonaws.${AWS::Region}.ecr.api"},
+        "VpcEndpointType": "Interface",
+        "SubnetIds": {"Ref": "PrivateSubnetIds"},
+        "SecurityGroupIds": [{"Ref": "VPCEndpointSecurityGroup"}],
+        "PrivateDnsEnabled": true
+      }
+    },
+    "ECRDKREndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": {"Ref": "VpcId"},
+        "ServiceName": {"Fn::Sub": "com.amazonaws.${AWS::Region}.ecr.dkr"},
+        "VpcEndpointType": "Interface",
+        "SubnetIds": {"Ref": "PrivateSubnetIds"},
+        "SecurityGroupIds": [{"Ref": "VPCEndpointSecurityGroup"}],
+        "PrivateDnsEnabled": true
+      }
+    },
+    "LogsEndpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": {"Ref": "VpcId"},
+        "ServiceName": {"Fn::Sub": "com.amazonaws.${AWS::Region}.logs"},
+        "VpcEndpointType": "Interface",
+        "SubnetIds": {"Ref": "PrivateSubnetIds"},
+        "SecurityGroupIds": [{"Ref": "VPCEndpointSecurityGroup"}],
+        "PrivateDnsEnabled": true
+      }
+    },
+    "S3Endpoint": {
+      "Type": "AWS::EC2::VPCEndpoint",
+      "Properties": {
+        "VpcId": {"Ref": "VpcId"},
+        "ServiceName": {"Fn::Sub": "com.amazonaws.${AWS::Region}.s3"},
+        "VpcEndpointType": "Gateway",
+        "RouteTableIds": {"Ref": "RouteTableIds"},
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": "*",
+              "Action": [
+                "s3:GetObject",
+                "s3:GetObjectVersion",
+                "s3:ListBucket"
+              ],
+              "Resource": "*"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "ClusterName": {
+      "Description": "ECS Cluster Name",
+      "Value": {"Ref": "ECSCluster"}
+    },
+    "ClusterArn": {
+      "Description": "ECS Cluster ARN",
+      "Value": {"Fn::GetAtt": ["ECSCluster", "Arn"]}
+    },
+    "ServiceName": {
+      "Description": "ECS Service Name",
+      "Value": {"Fn::Sub": "${AppName}-service"}
+    },
+    "ServiceArn": {
+      "Description": "ECS Service ARN",
+      "Value": {
+        "Fn::If": [
+          "CreateALBCondition",
+          {"Ref": "ECSServiceWithALB"},
+          {"Ref": "ECSServiceWithoutALB"}
+        ]
+      }
+    },
+    "TaskDefinitionArn": {
+      "Description": "ECS Task Definition ARN",
+      "Value": {"Ref": "ECSTaskDefinition"}
+    },
+    "LoadBalancerDNS": {
+      "Description": "Load Balancer DNS Name (only available if ALB is created)",
+      "Value": {
+        "Fn::If": [
+          "CreateALBCondition",
+          {"Fn::GetAtt": ["ApplicationLoadBalancer", "DNSName"]},
+          "N/A - ALB not created"
+        ]
+      }
+    },
+    "LoadBalancerArn": {
+      "Description": "Load Balancer ARN (only available if ALB is created)",
+      "Value": {
+        "Fn::If": [
+          "CreateALBCondition",
+          {"Ref": "ApplicationLoadBalancer"},
+          "N/A - ALB not created"
+        ]
+      }
+    },
+    "LoadBalancerType": {
+      "Description": "Load Balancer type (internal or internet-facing)",
+      "Value": {
+        "Fn::If": [
+          "CreateALBCondition",
+          {
+            "Fn::If": [
+              "EnableALBPublicAccessCondition",
+              "internet-facing",
+              "internal"
+            ]
+          },
+          "N/A - ALB not created"
+        ]
+      }
+    },
+    "TargetGroupArn": {
+      "Description": "Target Group ARN (only available if ALB is created)",
+      "Value": {
+        "Fn::If": [
+          "CreateALBCondition",
+          {"Ref": "ALBTargetGroup"},
+          "N/A - ALB not created"
+        ]
+      }
+    }
+  }
+}

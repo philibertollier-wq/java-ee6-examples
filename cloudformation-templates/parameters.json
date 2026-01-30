@@ -1,0 +1,66 @@
+[
+  {
+    "ParameterKey": "AppName",
+    "ParameterValue": "my-app"
+  },
+  {
+    "ParameterKey": "ImageUri",
+    "ParameterValue": "123456789012.dkr.ecr.us-west-2.amazonaws.com/my-app"
+  },
+  {
+    "ParameterKey": "ImageTag",
+    "ParameterValue": "latest"
+  },
+  {
+    "ParameterKey": "VpcId",
+    "ParameterValue": "vpc-12345678"
+  },
+  {
+    "ParameterKey": "PrivateSubnetIds",
+    "ParameterValue": "subnet-12345678,subnet-87654321"
+  },
+  {
+    "ParameterKey": "PublicSubnetIds",
+    "ParameterValue": "subnet-public1,subnet-public2"
+  },
+  {
+    "ParameterKey": "VpcCidr",
+    "ParameterValue": "10.0.0.0/16"
+  },
+  {
+    "ParameterKey": "RouteTableIds",
+    "ParameterValue": "rtb-xxxxxxxxxxxxx,rtb-yyyyyyyyyyyyy"
+  },
+  {
+    "ParameterKey": "CreateALB",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "EnableALBPublicAccess",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "TaskCpu",
+    "ParameterValue": "256"
+  },
+  {
+    "ParameterKey": "TaskMemory",
+    "ParameterValue": "512"
+  },
+  {
+    "ParameterKey": "ContainerPort",
+    "ParameterValue": "3000"
+  },
+  {
+    "ParameterKey": "DesiredCount",
+    "ParameterValue": "1"
+  },
+  {
+    "ParameterKey": "HealthCheckPath",
+    "ParameterValue": "/"
+  },
+  {
+    "ParameterKey": "LogRetentionDays",
+    "ParameterValue": "14"
+  }
+]
